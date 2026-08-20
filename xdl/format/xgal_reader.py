@@ -100,6 +100,7 @@ class XgalStore:
                 followers, following,
             ) = struct.unpack_from("<12I", raw, base)
             media_count, media_start = struct.unpack_from("<II", raw, base + 48)
+            latest_id = struct.unpack_from("<Q", raw, base + 56)[0]
             uid = self._read_str(uid_off, uid_len)
             self._uid_to_idx[uid] = i
             users.append({
@@ -113,7 +114,7 @@ class XgalStore:
                 "media_count": media_count,
                 "media_start": media_start,
                 "latest_at": "",
-                "latest_id": media_start + media_count - 1 if media_count else 0,
+                "latest_id": latest_id,
                 "preview": [],
             })
         self._users = users

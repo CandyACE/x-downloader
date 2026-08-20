@@ -1,113 +1,28 @@
-# AGENTS.md
+# xdl 开发指南
 
-## Project
+## 环境与验证
 
-`xdl` — CLI tool for downloading X/Twitter images, GIFs, and videos using browser cookie authentication. No developer account or API key needed. Built with Python 3.10+ / asyncio / httpx / click / rich.
+- 要跑完整本地检查，安装开发依赖：`pip install -e ".[dev]"`。Python 最低版本为 3.10。
+- 基础安装刻意不包含 AI/ML 依赖；涉及 CLIP 或向量检索时使用 `pip install -e ".[dev,ai]"`。AI 相关逻辑必须仍能在未安装这些依赖时导入并给出明确错误。
+- CI 的基础矩阵为 Python 3.10、3.11、3.12，覆盖 Linux、Windows、macOS；验证顺序为 `ruff check .` 后 `pytest -v`。AI extras 仅在 Linux/Python 3.11 额外安装并运行测试。
+- 聚焦测试可用 `pytest tests/test_client.py -k cursor`；pytest 已配置 `asyncio_mode = "auto"`，不要手动管理测试事件循环。
+- Ruff 目标为 Python 3.10，行宽 100；启用 `E`、`F`、`W`、`I`，但忽略 `E501`。
 
-## Setup
+## CLI 与配置
 
-```bash
-python -m venv .venv
-source .venv/bin/activate   # or .venv\Scripts\activate on Windows
-pip install -e .
-```
+- 安装入口是 `xdl.cli:main`；命令必须在 `xdl/cli.py` 导入并通过 `cli.add_command()` 注册。以该文件为实际命令清单，README 中的 `xdl convert` 示例当前未被注册。
+- Cookie 及本地配置绝不提交。配置优先级是环境变量 > 当前工作目录的 `.env` > `~/.x-downloader/config.json` > 内置默认值；`X_AUTH_TOKEN`、`X_CT0`、`X_PROXY`、`X_CONCURRENCY` 等环境变量会覆盖下层配置。
+- X 前端更新后，GraphQL query ID 可能失效并导致 400/404。优先用 `xdl update-ids` 更新；默认 ID 位于 `xdl/config.py`。
 
-Optional AI extras (CLIP semantic search + sqlite-vec vector index):
+## 结构与约束
 
-```bash
-pip install -e ".[ai]"
-```
+- 网络路径保持异步：`xdl/client.py` 使用 `httpx.AsyncClient`，下载由 `xdl/downloader.py` 调度；Pillow、ffmpeg 等 CPU/阻塞工作放进 `asyncio.to_thread()`。
+- `user` 和 `likes` 的公共扫描、续传、增量逻辑在 `xdl/commands/_feed.py` 的 `FeedSpec` / `run_feed()`。新增同类 feed 命令应复用它，而非复制分页和下载循环。
+- 当前 `user`、`likes` 与 `tweet` 实际上都要求 `--db`，并使用 `SQLiteStore` 保存媒体和游标；不要按 README 的旧“默认文件夹模式”说明实现新功能。
+- SQLite 模式下 `xdl/store.py` 同时承担媒体 BLOB、嵌入和去重；`KVStore` 是游标/续传状态的抽象。修改存储接口时要同时考虑这些状态键。
+- X API 返回结构由 `xdl/media_parser.py` 归一化为 `MediaItem`；解析变更应补充 `tests/test_media_parser.py` 的嵌套推文、图片、视频/GIF 覆盖。
 
-Development dependencies (pytest, ruff):
+## 前端与发布
 
-```bash
-pip install -e ".[dev]"
-```
-
-No lockfile — use `requirements.txt` or `pyproject.toml` deps directly.
-
-## Run
-
-```bash
-xdl <command>          # after pip install -e .
-python -m xdl <command> # alternative entrypoint
-```
-
-CLI entry point: `xdl/cli.py` → `main()` → click group. Each subcommand lives in `xdl/commands/<name>.py`.
-
-## Development commands
-
-Run lint and tests before committing:
-
-```bash
-ruff check .                # lint
-pytest -v                   # run test suite
-```
-
-CI runs both of the above on Python 3.10, 3.11, and 3.12 via GitHub Actions.
-
-For manual smoke testing (requires valid credentials):
-
-```bash
-xdl doctor                  # check credentials + API connectivity
-xdl user <username> --limit 5  # smoke-test a download
-python -c "from xdl import __version__; print(__version__)"  # import check
-```
-
-## Architecture
-
-### Storage modes
-
-- **folder** (default): files written to `downloads/<user>/`, tracked in `downloads/.x-dl-history.db` via `DownloadDB`
-- **sqlite**: all media stored as BLOBs in a single `.db` file via `SQLiteStore`
-
-Both satisfy the `KVStore` protocol (`xdl/db.py:16`) for cursor/resume state. Commands accept either via the `--mode` flag.
-
-### Key modules
-
-| Module | Role |
-|---|---|
-| `xdl/cli.py` | Click CLI entry, registers all subcommands |
-| `xdl/client.py` | Async GraphQL client for X internal API (pagination, retries, rate-limiting) |
-| `xdl/auth.py` | Cookie-based auth headers |
-| `xdl/config.py` | Config loading: env vars → `.env` → `~/.x-downloader/config.json` |
-| `xdl/commands/_feed.py` | Shared scan-and-download driver for `user` and `likes` commands (~90% shared logic) |
-| `xdl/downloader.py` | Async concurrent download engine with exponential backoff |
-| `xdl/store.py` | SQLite media BLOB store, embeddings, and deduplication |
-| `xdl/db.py` | Folder-mode download history DB + `KVStore` protocol |
-| `xdl/media_parser.py` | Tweet → `MediaItem` extraction |
-| `xdl/clip_encoder.py` | CLIP text/image embedding for semantic search (requires `[ai]` extras) |
-| `xdl/phash.py` | SHA-256 + dHash perceptual hashing for duplicate detection |
-| `xdl/gallery.py` | Static HTML gallery generator (reads from `xdl/static/`) |
-| `xdl/serve.py` | HTTP gallery server + REST API (stdlib `http.server`, no deps) |
-| `xdl/thumb.py` | Video thumbnails via ffmpeg pipe (no temp files), image resize via Pillow |
-| `xdl/archive.py` | X data archive (`like.js`) parser |
-| `xdl/_fetch_ids.py` | Extract GraphQL query IDs from X's JS bundles |
-
-### Additional commands
-
-| Command | Module | Role |
-|---|---|---|
-| `xdl merge-db` | `xdl/commands/merge_db.py` | Merge one SQLite gallery DB into another |
-| `xdl import-folder` | `xdl/commands/import_folder.py` | Import a local folder into a SQLite gallery |
-| `xdl compute-embeddings` | `xdl/commands/compute_embeddings.py` | Compute CLIP embeddings for images in a DB |
-| `xdl dedupe` | `xdl/commands/dedupe.py` | Find and remove exact/near-duplicate media |
-| `xdl export` | `xdl/commands/export.py` | Export media from a SQLite DB to a folder tree |
-| `xdl vacuum` | `xdl/commands/vacuum.py` | Compact and optimize a SQLite DB |
-
-### GraphQL query IDs
-
-Hardcoded defaults in `xdl/config.py:27-34`. X rotates these when it updates its frontend — stale IDs cause 400/404. Fix with `xdl update-ids` (fetches from X's JS bundles) or manually via `xdl config --query-id`.
-
-### Config priority
-
-Environment variables (`X_AUTH_TOKEN`, `X_CT0`, `X_PROXY`, `X_CONCURRENCY`, `X_OUTPUT_DIR`) override `.env` file which overrides `~/.x-downloader/config.json`.
-
-## Conventions
-
-- **Async throughout**: all network I/O uses `asyncio` + `httpx.AsyncClient`. CPU-bound work (`ffmpeg`, Pillow) runs in `asyncio.to_thread()`.
-- **Windows UTF-8**: `cli.py` and `__main__.py` set console codepage to 65001 for Rich Unicode output.
-- **No type checker in CI**: the codebase uses `from __future__ import annotations` and type hints but has no mypy/pyright config.
-- **Static assets**: gallery CSS/JS/HTML live in `xdl/static/` (bundled via `package-data`). Edit those files, not the Python string templates.
-- **Subcommands**: one file per command in `xdl/commands/`. Add new commands by creating the file and registering in `cli.py` with `cli.add_command()`.
-- **`_feed.py` pattern**: `user` and `likes` commands share logic via `run_feed()` + `FeedSpec` dataclass. New feed-like commands should follow this pattern rather than duplicating scan logic.
+- 画廊源码在 `frontend/`（Vue/Vite）。运行 `npm ci` 后在该目录执行 `npm run build`；Vite 会直接清空并重建 `xdl/static/dist/`，该目录才是 Python 包随发布携带、`xdl serve` 实际提供的资源。
+- 发版由推送 `v*` 标签触发：Python 3.12 执行 `python -m build`，再上传 `dist/`；修改包数据或前端产物时应确认 wheel/sdist 包含所需文件。

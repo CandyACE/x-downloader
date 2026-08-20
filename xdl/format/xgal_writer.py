@@ -29,8 +29,10 @@ to the output file, so peak memory stays low even for multi-GB DBs.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import struct
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
@@ -66,6 +68,147 @@ class _StringTable:
         return bytes(self._data)
 
 
+def update_xgal(
+    db_path: str | Path,
+    xgal_path: str | Path,
+    *,
+    progress_cb: Callable[[str, int, int], None] | None = None,
+) -> int:
+    """Add DB media missing from *xgal_path* and atomically replace that file.
+
+    The .xgal indexes contain absolute offsets, so an update is rebuilt into a
+    temporary standalone file before replacing the original.
+    """
+    from ..media_parser import MediaItem
+    from ..store import SQLiteStore
+    from .xgal_reader import XgalStore
+
+    db_path = Path(db_path)
+    xgal_path = Path(xgal_path)
+    existing = XgalStore(xgal_path)
+    with tempfile.TemporaryDirectory(dir=xgal_path.parent) as temp_dir:
+        merged_db_path = Path(temp_dir) / "merged.db"
+        merged = SQLiteStore(merged_db_path)
+        existing_keys: set[tuple[str, str, str]] = set()
+        existing_latest_ids: dict[str, int] = {}
+
+        try:
+            for user in existing.list_all_users():
+                existing_latest_ids[user["user_id"]] = int(user.get("latest_id") or 0)
+                merged.upsert_user(
+                    user["user_id"],
+                    user["screen_name"],
+                    user["display_name"],
+                    profile={
+                        "avatar_url": user["avatar_url"],
+                        "bio": user["bio"],
+                        "followers_count": user["followers_count"],
+                        "following_count": user["following_count"],
+                    },
+                )
+                thumbs: list[tuple[str, str, bytes]] = []
+                for media in existing.list_media(user["user_id"]):
+                    key = (media["user_id"], media["filename"], media["tweet_id"] or "")
+                    existing_keys.add(key)
+                    merged.save(
+                        MediaItem(
+                            media["tweet_id"], media["user_id"], user["screen_name"],
+                            user["display_name"], "", media["filename"], media["media_type"],
+                            media["tweet_text"],
+                        ),
+                        existing.get_media_blob(media["user_id"], media["filename"]) or b"",
+                    )
+                    thumb = existing.get_thumb_blob(media["user_id"], media["filename"])
+                    if thumb:
+                        thumbs.append((media["user_id"], media["filename"], thumb))
+                if thumbs:
+                    merged.save_thumbs_batch(thumbs)
+
+            settings = existing._load_settings()
+            if settings.get("favorites"):
+                merged.set("gallery_favorites_v1", json.dumps(settings["favorites"]))
+            if settings.get("theme"):
+                merged.set("gallery_theme", settings["theme"])
+        finally:
+            existing.close_all()
+
+        source = SQLiteStore(db_path)
+        added = 0
+        added_users: set[str] = set()
+        try:
+            source_users = source.list_all_users()
+            with source._conn() as conn:
+                source_latest_ids = {
+                    row["user_id"]: int(row["latest_id"] or 0)
+                    for row in conn.execute("SELECT user_id, latest_id FROM user_stats")
+                }
+
+            for user in source_users:
+                merged.upsert_user(
+                    user["user_id"], user["screen_name"], user["display_name"],
+                    profile={
+                        "avatar_url": user.get("avatar_url", ""),
+                        "bio": user.get("bio", ""),
+                        "followers_count": user.get("followers_count", 0),
+                        "following_count": user.get("following_count", 0),
+                    },
+                )
+                thumbs = []
+                for media in source.list_media(user["user_id"]):
+                    key = (user["user_id"], media["filename"], media["tweet_id"] or "")
+                    if key in existing_keys:
+                        continue
+                    merged.save(
+                        MediaItem(
+                            media["tweet_id"], user["user_id"], user["screen_name"],
+                            user["display_name"], "", media["filename"], media["media_type"],
+                            media["tweet_text"] or "",
+                        ),
+                        source.get_media_blob(user["user_id"], media["filename"]) or b"",
+                    )
+                    thumb = source.get_thumb_blob(user["user_id"], media["filename"])
+                    if thumb:
+                        thumbs.append((user["user_id"], media["filename"], thumb))
+                    added += 1
+                    added_users.add(user["user_id"])
+                if thumbs:
+                    merged.save_thumbs_batch(thumbs)
+
+            for key in ("gallery_favorites_v1", "gallery_theme"):
+                value = source.get(key)
+                if value is not None:
+                    merged.set(key, value)
+
+            max_existing_latest_id = max(existing_latest_ids.values(), default=0)
+            ordered_added_users = sorted(
+                added_users,
+                key=lambda user_id: (source_latest_ids.get(user_id, 0), user_id),
+            )
+            with merged._conn() as conn:
+                conn.executemany(
+                    "UPDATE user_stats SET latest_id=? WHERE user_id=?",
+                    [
+                        (max_existing_latest_id + rank, user_id)
+                        for rank, user_id in enumerate(ordered_added_users, start=1)
+                    ],
+                )
+        finally:
+            source.close_all()
+            merged.close_all()
+
+        with tempfile.NamedTemporaryFile(
+            suffix=".xgal", prefix=f".{xgal_path.stem}-", dir=xgal_path.parent, delete=False
+        ) as temp_file:
+            temp_xgal_path = Path(temp_file.name)
+        try:
+            write_xgal(merged_db_path, temp_xgal_path, progress_cb=progress_cb)
+            os.replace(temp_xgal_path, xgal_path)
+        finally:
+            temp_xgal_path.unlink(missing_ok=True)
+
+    return added
+
+
 def write_xgal(
     db_path: str | Path,
     output_path: str | Path,
@@ -90,23 +233,13 @@ def write_xgal(
     users = conn.execute(
         """
         SELECT s.user_id, u.screen_name, u.display_name, u.avatar_url, u.bio,
-               u.followers_count, u.following_count, s.media_count, s.latest_at
+               u.followers_count, u.following_count, s.media_count, s.latest_id
         FROM user_stats s
         JOIN users u ON u.user_id = s.user_id
         WHERE s.media_count > 0
         ORDER BY u.display_name, u.screen_name
         """
     ).fetchall()
-
-    uid_to_idx: dict[str, int] = {}
-    for i, u in enumerate(users):
-        uid_to_idx[u["user_id"]] = i
-        # Prime the string table
-        strs.add(u["user_id"])
-        strs.add(u["screen_name"] or "")
-        strs.add(u["display_name"] or "")
-        strs.add(u["avatar_url"] or "")
-        strs.add(u["bio"] or "")
 
     # Media metadata + sizes only (no data BLOB)
     # MUST use the same ordering as users (display_name, screen_name) so
@@ -125,6 +258,19 @@ def write_xgal(
         ORDER BY u.display_name, u.screen_name, m.id DESC
         """
     ).fetchall()
+    selected_counts: dict[str, int] = {}
+    for m in media_meta:
+        selected_counts[m["user_id"]] = selected_counts.get(m["user_id"], 0) + 1
+    users = [u for u in users if selected_counts.get(u["user_id"], 0) > 0]
+    uid_to_idx: dict[str, int] = {}
+    for i, u in enumerate(users):
+        uid_to_idx[u["user_id"]] = i
+        # Prime the string table
+        strs.add(u["user_id"])
+        strs.add(u["screen_name"] or "")
+        strs.add(u["display_name"] or "")
+        strs.add(u["avatar_url"] or "")
+        strs.add(u["bio"] or "")
 
     # Prime string table for media strings
     for m in media_meta:
@@ -137,7 +283,6 @@ def write_xgal(
     user_entries: list[bytes] = []
     media_start = 0
     for i, u in enumerate(users):
-        latest_ts = _snowflake_ms(u["latest_at"]) if u["latest_at"] else 0
         entry = struct.pack(
             "<12I",
             *strs.add(u["user_id"]),
@@ -149,12 +294,12 @@ def write_xgal(
             u["following_count"] or 0,
         ) + struct.pack(
             "<IIQ",
-            u["media_count"],
+            selected_counts[u["user_id"]],
             media_start,
-            latest_ts,
+            u["latest_id"] or 0,
         )
         user_entries.append(entry)
-        media_start += u["media_count"]
+        media_start += selected_counts[u["user_id"]]
 
     # Calculate data offsets (cumulative)
     media_entries: list[bytes] = []
