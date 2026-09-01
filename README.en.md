@@ -1,406 +1,496 @@
-# xdl — X (Twitter) Media Downloader
+# xdl — X (Twitter) Media Downloader and Gallery
 
+[![CI](https://github.com/CandyACE/x-downloader/actions/workflows/ci.yml/badge.svg)](https://github.com/CandyACE/x-downloader/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![Version 0.4.0](https://img.shields.io/badge/version-0.4.0-green.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-0.3.0-green.svg)](CHANGELOG.md)
 
-> Download images, GIFs, and videos from X (Twitter) using browser cookies.  
-> **No Developer Account, no API Key required.**
+> Authenticate to X with browser cookies, download images, GIFs, and videos,
+> and keep media, tweet metadata, thumbnails, download state, and search data
+> together in a SQLite gallery database.
+>
+> **No X Developer Account or API key is required.**
 
 [中文](README.zh-CN.md) | English
 
----
-
 ![xdl CLI](docs/screenshot.svg)
 
-## Table of Contents
+## Important: folder download mode has been removed
 
-- [Features](#features)
-- [Requirements](#requirements)
-- [Installation](#installation)
-- [Authentication](#authentication)
-- [Configuration](#configuration)
-- [Usage](#usage)
-- [Storage Modes](#storage-modes)
-- [Project Structure](#project-structure)
-- [Troubleshooting](#troubleshooting)
-- [Proxy Support](#proxy-support)
-- [Contributing](#contributing)
-- [Disclaimer](#disclaimer)
-- [License](#license)
+The current version uses **SQLite single-file storage only**:
 
----
+- `xdl user`, `xdl likes`, and `xdl tweet` all require `--db <database-path>`.
+- Downloaded media is stored as BLOB data inside the `.db` file, not written directly to folders.
+- `--output` and `--single` may still appear in some command help for compatibility, but they no longer select a storage mode.
+- To obtain regular files, run `xdl export <database> --output <directory>` after downloading.
+- The old `xdl gallery` command only prints a deprecation message; use `xdl serve <database>`.
+- A `convert.py` source file remains in the repository, but `xdl convert` is not registered in the current CLI and must not be used as documented by older releases.
 
 ## Features
 
 | Feature | Description |
 | --- | --- |
-| 🖼️ **User Media** | Download all images, GIFs, and videos from any user's tweets; `--media-only` queries the Media tab directly |
-| ❤️ **Liked Tweets** | Download media from your liked tweets, organized by original author |
-| 🐦 **Single Tweet** | Download media from a single tweet by ID or URL |
-| 🔍 **Type Filter** | `--image-only` / `--video-only` to download only images (incl. GIFs) or videos |
-| 📦 **Two Storage Modes** | `folder` (directory tree) or `sqlite` (single `.db` file) |
-| 🌐 **Built-in Gallery** | `xdl serve` starts a Vue-based local HTTP server to visually browse downloaded media |
-| 🔄 **Incremental & Resume** | Second run only downloads new content; Ctrl+C resumes from where it left off |
-| ⚡ **Concurrent Downloads** | Async multi-threaded, default 5 concurrent connections |
-| 📁 **Archive Import** | Bulk import liked media from X data archive (`like.js`) |
-| 🎞️ **Video Thumbnails** | Auto-generate MP4 preview images via ffmpeg |
-| 🤖 **AI Semantic Search** | Search images by text or image using CLIP embeddings (requires `pip install -e ".[ai]"`) |
-| 🔁 **Near-duplicate Detection** | Find and remove duplicate or visually similar images by perceptual hash (dHash) |
-| 📂 **Import Folder** | Import an existing local folder of media into a SQLite gallery |
-| 🧩 **Merge DB** | Merge one SQLite gallery database into another |
-| 📤 **Export** | Export media from a SQLite database back to a folder tree |
-| 🖼️ **Export Gallery** | Export a gallery to a static directory for offline browsing |
-| 🧹 **Vacuum** | Compact and optimize a SQLite gallery database |
-
----
+| User media | Download images, GIFs, and videos from a user's timeline or Media tab |
+| Liked media | Download media from tweets liked by the current account |
+| Single or batch tweets | Accept one or more tweet IDs/URLs, or read them from a text file |
+| SQLite gallery | Store media, users, tweets, thumbnails, cursors, and dedupe data in one `.db` file |
+| Incremental and resumable | Later runs scan for new content by default and interrupted runs can resume |
+| Media filtering | Filter by image/GIF, video, date range, retweets, and quoted tweets |
+| Web gallery | Vue gallery with browsing, favorites, deletion, search, and maintenance tasks |
+| XGAL export | Export or incrementally update a portable, read-only `.xgal` gallery |
+| Database maintenance | Statistics, thumbnails, merge, folder import, file export, VACUUM, and metadata refresh |
+| AI semantic search | CLIP-powered text-to-image search, image-to-image search, and semantic dedupe |
+| Duplicate detection | SHA-256 exact matches, dHash perceptual matches, and CLIP semantic matches |
 
 ## Requirements
 
 - Python 3.10+
-- [ffmpeg](https://ffmpeg.org/download.html) _(optional, for video thumbnails)_
-- PyTorch / `sentence-transformers` _(optional, for AI semantic search — install via `pip install -e ".[ai]"`)_
-
----
+- ffmpeg: optional, for video and GIF thumbnails
+- AI extras: optional, for CLIP semantic search and semantic duplicate detection
 
 ## Installation
 
 ```bash
-git clone https://github.com/yourusername/x-downloader.git
+git clone https://github.com/CandyACE/x-downloader.git
 cd x-downloader
 
 python -m venv .venv
-source .venv/bin/activate        # macOS / Linux
-# .venv\Scripts\activate         # Windows
+
+# Windows PowerShell
+.\.venv\Scripts\Activate.ps1
+
+# macOS / Linux
+# source .venv/bin/activate
 
 pip install -e .
 ```
 
-> **Base install** does not include PyTorch or `sentence-transformers`.  
-> To enable AI semantic search and the sqlite-vec vector index, install the optional AI extras:
-> ```bash
-> pip install -e ".[ai]"
-> ```
+Enable AI features:
 
-> **Optional:** Video thumbnails require [ffmpeg](https://ffmpeg.org/download.html) to be installed on your system.  
-> SOCKS5 proxy support requires `httpx[socks]` (already included in dependencies).
+```bash
+pip install -e ".[ai]"
+```
 
----
+Install development dependencies:
 
-## Authentication
+```bash
+pip install -e ".[dev]"
+```
 
-xdl authenticates using your browser cookies — no developer account or API key needed.
+## Quick start
 
-1. Open [x.com](https://x.com) and log in.
-2. Press **F12** → **Application** → **Cookies** → `https://x.com`.
-3. Copy the **Value** of these two cookies:
+```bash
+# 1. Save login cookies
+xdl config --auth-token "your_auth_token" --ct0 "your_ct0"
 
-   | Cookie | Description |
-   | --- | --- |
-   | `auth_token` | Login credential (~40 hex characters) |
-   | `ct0` | CSRF token (~32 characters) |
+# 2. Optional: explicitly create an empty database
+xdl init-db gallery.db
 
-> ⚠️ **Never share your cookies or commit them to a repository.**
+# 3. Download user media
+xdl user username --db gallery.db
 
----
+# 4. Open the gallery
+xdl serve gallery.db
+```
+
+`xdl user`, `xdl likes`, and `xdl tweet` automatically create the database when
+it does not exist, so `xdl init-db` is not required before downloading.
+
+## Getting cookies
+
+1. Open [x.com](https://x.com) in your browser and sign in.
+2. Open developer tools: **F12 → Application → Cookies → https://x.com**.
+3. Copy the values of these cookies:
+
+| Cookie | Purpose |
+| --- | --- |
+| `auth_token` | Login credential |
+| `ct0` | CSRF credential |
+
+Cookies are equivalent to login credentials. **Never share or commit them.**
+
+You can also try automatic browser capture:
+
+```bash
+xdl config --login
+```
+
+This launches Chrome or Edge with a temporary browser profile and remains an
+experimental feature.
 
 ## Configuration
 
-### Option A: `.env` file (recommended)
+### `.env` file
 
-Create a `.env` file in the project root (already in `.gitignore`):
+Create `.env` in the current working directory:
 
 ```env
 X_AUTH_TOKEN=your_auth_token
 X_CT0=your_ct0
 
 # Optional
-X_OUTPUT_DIR=./downloads
 X_CONCURRENCY=5
 X_PROXY=http://127.0.0.1:7890
+X_VECTOR_MODE=true
 ```
 
-### Option B: CLI
+### Configuration command
 
 ```bash
 xdl config --auth-token "..." --ct0 "..."
-xdl config --auth-token "..." --ct0 "..." --proxy "http://127.0.0.1:7890"
+xdl config --proxy "http://127.0.0.1:7890"
+xdl config --concurrency 5
+xdl config --vector-mode on
+xdl config --notify
 ```
 
-Config is saved to `~/.x-downloader/config.json`.
+The configuration file is stored at:
 
-> **Priority order:** Environment variables → `.env` → `~/.x-downloader/config.json`
-
-### Option C: Browser auto-capture (experimental)
-
-```bash
-xdl config --login
+```text
+~/.x-downloader/config.json
 ```
 
-This opens Chrome/Edge automatically and extracts cookies after login.
+Configuration priority:
 
----
+```text
+Environment variables > .env in the current directory > ~/.x-downloader/config.json > defaults
+```
 
-## Usage
+## Downloading media
 
-### Download User Media
+### Download user media
 
 ```bash
-# Download all media from @username (incremental)
-xdl user username
+# Incremental download by default
+xdl user username --db gallery.db
 
-# Save to a specific directory (folder mode)
-xdl user username --output ~/pictures
+# Query the profile Media tab only
+xdl user username --media-only --db gallery.db
 
-# Use SQLite single-file mode
-xdl user username --mode sqlite --db ~/gallery.db
+# Scan at most 100 tweets
+xdl user username --limit 100 --db gallery.db
 
-# Scan only the latest 100 tweets
-xdl user username --limit 100
+# Ignore incremental history and scan again
+xdl user username --full --db gallery.db
 
-# Force full re-scan (ignore incremental records)
-xdl user username --full
-
-# Query the Media tab only (faster, server-side filtered)
-xdl user username --media-only
-
-# SQLite + Media tab combination (recommended)
-xdl user username --media-only --db ~/gallery.db
+# Inclusive date range
+xdl user username --since 2026-01-01 --until 2026-06-30 --db gallery.db
 
 # Images and GIFs only
-xdl user username --image-only
+xdl user username --image-only --db gallery.db
 
 # Videos only
-xdl user username --video-only
+xdl user username --video-only --db gallery.db
 
-# Reduce scan speed to avoid rate limiting (seconds)
-xdl user username --scan-delay 2.0
+# Exclude media from retweets and quoted tweets
+xdl user username --no-retweets --no-quotes --db gallery.db
 
-# Debug mode (print API request details)
-xdl user username --debug
+# Adjust page delay and print request diagnostics
+xdl user username --scan-delay 2.0 --debug --db gallery.db
 ```
 
-> **About `--media-only`**: Uses X's `UserMedia` GraphQL endpoint (same as the profile Media tab). It filters out text-only tweets server-side, making pagination faster (~10 media items per page).  
-> ⚠️ This endpoint **does not include retweet media**. Use normal mode (without `--media-only`) if you need retweet media.  
-> Resume state is **independent** between the two modes — you can run both for the same user.
+Notes:
 
-**Output path (folder mode):** `downloads/username_userID/tweetID_index.jpg`
+- `--limit` limits scanned tweets, not downloaded files.
+- `--media-only` uses the `UserMedia` endpoint. It is usually faster but excludes retweet media.
+- The normal timeline and `--media-only` keep independent incremental/resume state.
+- `--image-only` and `--video-only` cannot be used together.
 
-### Download Liked Tweets
+### Download liked media
 
 ```bash
-# Download all liked media (auto-detect your account)
-xdl likes
+# Auto-detect the current account
+xdl likes --db gallery.db
 
-# Specify username if auto-detection fails
-xdl likes --me your_username
+# Supply your username if auto-detection fails
+xdl likes --me your_username --db gallery.db
 
-# Specify directory / limit count / specify database
-xdl likes --output ~/pictures --limit 500
-xdl likes --db ~/gallery.db
+# Limit the number of scanned tweets
+xdl likes --limit 500 --db gallery.db
 
-# Images and GIFs only
-xdl likes --image-only
+# Filter by date and media type
+xdl likes --since 2026-01-01 --image-only --db gallery.db
+
+# Force a complete rescan
+xdl likes --full --db gallery.db
+```
+
+### Download one or more tweets
+
+```bash
+# Tweet ID
+xdl tweet 1234567890 --db gallery.db
+
+# Tweet URL
+xdl tweet https://x.com/user/status/1234567890 --db gallery.db
+
+# Multiple IDs or URLs
+xdl tweet 1111111111 2222222222 3333333333 --db gallery.db
+
+# Read one ID or URL per line
+xdl tweet --file tweets.txt --db gallery.db
 
 # Videos only
-xdl likes --video-only
+xdl tweet 1234567890 --video-only --db gallery.db
 ```
 
-### Download a Single Tweet
+## Browsing and exporting galleries
+
+### Browse a SQLite database
 
 ```bash
-# By tweet ID
-xdl tweet 1234567890
-
-# By tweet URL
-xdl tweet https://x.com/user/status/1234567890
-
-# Save to a SQLite database
-xdl tweet 1234567890 --single --db ~/gallery.db
-```
-
-### Built-in Gallery Server
-
-```bash
-# Browse a SQLite gallery database
 xdl serve gallery.db
-
-# Specify port
 xdl serve gallery.db --port 8080
 ```
 
-A browser will automatically open at `http://localhost:<port>`. Right-click to delete media items.
+The server listens on `127.0.0.1`, selects an available port by default, and
+opens the browser automatically. Press `Ctrl+C` to stop it.
 
-### Other Commands
+### Export regular files
 
 ```bash
-# Diagnose credentials and API connectivity
-xdl doctor
+xdl export gallery.db --output ./exported
+```
 
-# Refresh GraphQL query IDs when X changes its frontend
-xdl update-ids
+This exports a copy from SQLite. It does not restore the old folder download mode.
 
-# Show download statistics
+### Export XGAL
+
+```bash
+# Creates gallery.xgal by default
+xdl export-gallery gallery.db
+
+# Choose an output file
+xdl export-gallery gallery.db --output portable.xgal
+
+# Merge newly added DB media into an existing XGAL
+xdl export-gallery gallery.db --update portable.xgal
+
+# Browse XGAL
+xdl serve portable.xgal
+```
+
+`.xgal` is designed for portable, read-only browsing. Write operations in an
+`.xgal` gallery do not modify the source file.
+
+## Database management
+
+```bash
+# Create an empty database
+xdl init-db gallery.db
+
+# Replace an existing target
+xdl init-db gallery.db --force
+
+# Show statistics
 xdl stats gallery.db
 
-# Pre-generate video thumbnails (requires ffmpeg)
+# Rebuild the cached user statistics
+xdl rebuild-stats gallery.db
+
+# Pre-generate thumbnails
 xdl thumbs gallery.db
+xdl thumbs gallery.db --workers 8
 
-# Import liked media from X data archive
-xdl import-archive /path/to/archive --db gallery.db
-
-# Convert between folder and SQLite storage modes
-xdl convert ./downloads gallery.db
-
-# Compute CLIP embeddings for images in a DB (requires AI extras)
-xdl compute-embeddings gallery.db
-
-# Find and remove exact / near-duplicate media
-xdl dedupe gallery.db
-
-# Import a local folder of media into a SQLite gallery
-xdl import-folder /path/to/folder --db gallery.db
-
-# Merge another SQLite DB into the target DB
+# Merge another database into the target
 xdl merge-db --from other.db --to gallery.db
 
-# Export media from a SQLite DB to a folder tree
-xdl export gallery.db --output ./exported
+# Import a local folder and create a local gallery user
+xdl import-folder ./pictures --db gallery.db --new-user \
+  --display-name "Local album" --screen-name local
 
-# Export a gallery to a static folder tree
-xdl export-gallery gallery.db --output ./exported-gallery
+# Import into an existing user_id
+xdl import-folder ./pictures --db gallery.db --user-id 123456789
 
-# Compact and optimize a SQLite DB
+# Import liked tweets from like.js in an X data archive
+xdl import-archive /path/to/twitter-archive --db gallery.db
+
+# Fill missing tweet text and timestamps
+xdl refresh-tweets gallery.db
+
+# Replace existing tweet text
+xdl refresh-tweets gallery.db --update-existing
+
+# Analyze and compact the database
 xdl vacuum gallery.db
 ```
 
----
+Stop `xdl serve` processes that are using the same database before running
+`xdl vacuum`.
 
-## Storage Modes
+## AI search and duplicate detection
 
-| | Folder Mode | SQLite Mode |
-| --- | --- | --- |
-| Storage format | Directory tree | Single `.db` file |
-| Direct access | ✅ Open with any image viewer | ❌ Requires `xdl serve` or export |
-| Gallery | Folder file tree (no built-in gallery) | ✅ Full Vue gallery (`xdl serve`) |
-| Portability | ❌ Entire directory needed | ✅ Single file |
-| Search / Delete | ❌ | ✅ Supported in `xdl serve` |
-| AI Search | ❌ | ✅ Requires `pip install -e ".[ai]"` |
-| Deduplication | ❌ | ✅ Supported via `xdl dedupe` |
+### Enable semantic search
 
----
-
-## Project Structure
-
-```text
-x-downloader/
-├── xdl/                        ← Python package
-│   ├── __init__.py
-│   ├── cli.py                  ← CLI entry point (registers all subcommands)
-│   ├── _helpers.py             ← Shared utilities, constants, KVStore protocol
-│   ├── commands/               ← Subcommand implementations
-│   │   ├── config.py           ←   xdl config (incl. CDP browser login)
-│   │   ├── user.py             ←   xdl user
-│   │   ├── likes.py            ←   xdl likes
-│   │   ├── tweet.py            ←   xdl tweet
-│   │   ├── doctor.py           ←   xdl doctor
-│   │   ├── gallery_cmd.py      ←   xdl gallery
-│   │   ├── serve_cmd.py        ←   xdl serve
-│   │   ├── convert.py          ←   xdl convert
-│   │   ├── stats.py            ←   xdl stats
-│   │   ├── thumbs.py           ←   xdl thumbs
-│   │   ├── archive.py          ←   xdl import-archive
-│   │   ├── merge_db.py         ←   xdl merge-db
-│   │   ├── import_folder.py    ←   xdl import-folder
-│   │   ├── compute_embeddings.py ← xdl compute-embeddings
-│   │   ├── dedupe.py           ←   xdl dedupe
-│   │   ├── export.py           ←   xdl export
-│   │   ├── export_gallery.py   ←   xdl export-gallery
-│   │   └── vacuum.py           ←   xdl vacuum
-│   ├── auth.py                 ← Request headers / cookie auth
-│   ├── client.py               ← X GraphQL API client
-│   ├── clip_encoder.py         ← CLIP text/image embedding (requires AI extras)
-│   ├── config.py               ← Config loading and persistence
-│   ├── db.py                   ← Folder-mode download history DB (KVStore protocol)
-│   ├── downloader.py           ← Async concurrent download engine (exponential backoff)
-│   ├── gallery.py              ← HTML gallery generator
-│   ├── media_parser.py         ← Tweet media parsing
-│   ├── phash.py                ← Perceptual hashing (dHash) for duplicate detection
-│   ├── serve.py                ← Built-in HTTP gallery server + REST API
-│   ├── store.py                ← SQLite media storage, embeddings, dedupe
-│   ├── thumb.py                ← ffmpeg video thumbnail extraction
-│   ├── archive.py              ← X data archive parser
-│   └── _fetch_ids.py           ← Internal tool: extract Query IDs from X JS bundles
-├── frontend/                   ← Vue 3 SPA gallery source (built into xdl/static/dist/)
-├── tests/                      ← pytest test suite
-├── downloads/                  ← Default download directory (gitignored)
-├── .env                        ← Credentials (gitignored)
-├── pyproject.toml
-├── requirements.txt
-└── README.md
+```bash
+pip install -e ".[ai]"
+xdl config --vector-mode on
+xdl compute-embeddings gallery.db
+xdl serve gallery.db
 ```
 
----
+The gallery can then perform text-to-image and image-to-image search. The first
+model use may need to download model files.
 
-## Troubleshooting
+### Detect duplicate media
 
-| Error | Cause | Solution |
-| --- | --- | --- |
-| `401 Unauthorized` | Expired cookies | Re-copy `auth_token` and `ct0` from your browser |
-| `403 Forbidden` | Invalid cookies | Make sure you copy from `x.com` (not `twitter.com`) |
-| `503 Service Unavailable` | X server issue | Wait 30 seconds; auto-retries up to 8 times |
-| Auto-detect account fails | `settings.json` API unavailable | Use `xdl likes --me your_username` |
-| GraphQL request fails | Query ID has been updated | See below |
-| `--media-only` returns nothing | Empty Media tab or rate limited | Check user has media; try without `--media-only` |
+```bash
+# Show the complete duplicate report
+xdl dedupe gallery.db
 
-### Updating GraphQL Query IDs
+# Only compute missing hashes
+xdl dedupe gallery.db --scan-only
 
-When X updates its frontend and API requests start failing:
+# Exact matches only
+xdl dedupe gallery.db --exact
 
-1. Run `xdl update-ids` — fetches the latest IDs and saves them to your config in one step (use `--dry-run` to preview, `--proxy` if needed).
-2. Or check DevTools → Network, filter for `UserTweets` / `UserMedia` requests, and copy the ID from the URL, then run `xdl config --query-id "UserTweets=<ID>"`.
-3. See also: [fa0311/TwitterInternalAPIDocument](https://github.com/fa0311/TwitterInternalAPIDocument) (auto-updated daily).
+# Perceptual matches only
+xdl dedupe gallery.db --near --threshold 5
 
-`xdl update-ids` writes directly to `~/.x-downloader/config.json`; for the manual option, edit the `query_ids` field yourself.
+# Semantic matches; requires AI extras and image embeddings
+xdl dedupe gallery.db --semantic --semantic-threshold 0.95
 
----
+# Interactively review and delete duplicates
+xdl dedupe gallery.db --delete
 
-## Proxy Support
+# Preview automatic deletion without changing the database
+xdl dedupe gallery.db --yes --dry-run
+```
+
+Back up the `.db` file before automatic deletion.
+
+## Diagnostics and GraphQL query IDs
+
+```bash
+# Check cookies, proxy settings, and API connectivity
+xdl doctor
+
+# Preview fetched query IDs
+xdl update-ids --dry-run
+
+# Fetch and save query IDs
+xdl update-ids
+
+# Save without confirmation
+xdl update-ids --yes
+```
+
+After an X frontend update, stale GraphQL query IDs may cause `400` or `404`
+responses. Run `xdl update-ids` first when this happens.
+
+## Current CLI commands
+
+This list comes from the commands actually registered in `xdl/cli.py`:
+
+| Command | Purpose |
+| --- | --- |
+| `config` | Save cookies, proxy, concurrency, query IDs, notifications, and vector-search settings |
+| `doctor` | Diagnose credentials and connectivity |
+| `update-ids` | Update X GraphQL query IDs |
+| `init-db` | Create an empty SQLite gallery |
+| `user` | Download user media |
+| `likes` | Download liked media |
+| `tweet` | Download media from one or more tweets |
+| `serve` | Browse a `.db` or `.xgal` file |
+| `stats` | Show database statistics |
+| `rebuild-stats` | Rebuild cached user statistics |
+| `thumbs` | Generate thumbnails |
+| `import-archive` | Import liked tweets from an X data archive |
+| `import-folder` | Import a local folder into SQLite |
+| `merge-db` | Merge SQLite databases |
+| `refresh-tweets` | Refresh tweet text and timestamps |
+| `compute-embeddings` | Compute CLIP image embeddings |
+| `dedupe` | Detect and delete duplicate media |
+| `export` | Export database media to regular folders |
+| `export-gallery` | Export or update `.xgal` |
+| `vacuum` | Analyze and compact a database |
+| `gallery` | Deprecated compatibility command |
+
+Use built-in help for the authoritative option list:
+
+```bash
+xdl --help
+xdl <command> --help
+```
+
+## Proxy support
 
 ```env
-# HTTP/HTTPS proxy (e.g., Clash)
+# HTTP/HTTPS
 X_PROXY=http://127.0.0.1:7890
 
-# SOCKS5 proxy
+# SOCKS5
 X_PROXY=socks5://127.0.0.1:1080
 
 # Authenticated proxy
 X_PROXY=socks5://user:password@127.0.0.1:1080
 ```
 
----
+## Troubleshooting
 
-## Contributing
+| Symptom | Resolution |
+| --- | --- |
+| Missing `--db` | Add `--db gallery.db` to `user`, `likes`, or `tweet` |
+| `401 Unauthorized` | Copy fresh `auth_token` and `ct0` values from a signed-in `x.com` session |
+| `403 Forbidden` | Verify that the cookies came from `x.com` and the account is still signed in |
+| GraphQL returns `400/404` | Run `xdl update-ids` |
+| Liked-account auto-detection fails | Use `xdl likes --me your_username --db gallery.db` |
+| Video/GIF thumbnails are missing | Install ffmpeg and run `xdl thumbs gallery.db` |
+| AI search is unavailable | Install `.[ai]`, enable vector mode, and run `compute-embeddings` |
+| Regular files are needed | Download into the DB, then run `xdl export` |
+| `xdl convert` is missing | It is not registered; use `import-folder` or `export` |
 
-Contributions are welcome! Feel free to open an issue or submit a pull request.
+## Development and validation
 
-1. Fork the repository.
-2. Create a feature branch: `git checkout -b feature/your-feature`.
-3. Commit your changes: `git commit -m 'Add some feature'`.
-4. Push to the branch: `git push origin feature/your-feature`.
-5. Open a Pull Request.
+```bash
+pip install -e ".[dev]"
+ruff check .
+pytest -v
+```
 
----
+For AI-related development:
+
+```bash
+pip install -e ".[dev,ai]"
+```
+
+The gallery source is under `frontend/`, and its build output is written to
+`xdl/static/dist/`:
+
+```bash
+cd frontend
+npm ci
+npm run build
+```
+
+## Project structure
+
+```text
+x-downloader/
+├── xdl/
+│   ├── cli.py              # CLI registration entry point
+│   ├── commands/           # Click subcommands
+│   ├── client.py           # Async X GraphQL client
+│   ├── downloader.py       # Async download scheduling
+│   ├── media_parser.py     # Media parsing and normalization
+│   ├── store.py            # SQLite media, state, vector, and dedupe storage
+│   ├── serve.py            # Local gallery server and REST API
+│   ├── format/             # XGAL reader and writer
+│   └── static/dist/        # Packaged gallery frontend
+├── frontend/               # Vue / Vite gallery source
+├── tests/                  # pytest test suite
+├── pyproject.toml
+└── README.md
+```
 
 ## Disclaimer
 
-- Cookies may expire over time (typically weeks to months).
-- Keep concurrency reasonable (`X_CONCURRENCY`) to avoid rate limiting.
-- 429 / 5xx errors trigger automatic exponential-backoff retries (up to 3 times) and respect the `Retry-After` header.
-- This tool is intended for **personal use only**. Please comply with [X's Terms of Service](https://twitter.com/en/tos).
-
----
+- Cookies expire; protect and refresh them when needed.
+- Keep concurrency and page delay reasonable to reduce rate-limit risk.
+- Download only content that you are allowed to access and retain.
+- This project is intended for personal learning and archiving. Follow X's
+  terms of service and applicable laws.
 
 ## License
 
-MIT — see [LICENSE](LICENSE) for details.
+MIT. See [LICENSE](LICENSE).
